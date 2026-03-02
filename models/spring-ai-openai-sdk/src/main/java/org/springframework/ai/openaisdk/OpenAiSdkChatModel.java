@@ -24,6 +24,8 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.BiConsumer;
+import java.util.function.Consumer;
 import java.util.stream.Collectors;
 
 import com.openai.client.OpenAIClient;
@@ -50,6 +52,7 @@ import com.openai.models.chat.completions.ChatCompletionMessageParam;
 import com.openai.models.chat.completions.ChatCompletionMessageToolCall;
 import com.openai.models.chat.completions.ChatCompletionNamedToolChoice;
 import com.openai.models.chat.completions.ChatCompletionStreamOptions;
+import com.openai.models.chat.completions.ChatCompletionSystemMessageParam;
 import com.openai.models.chat.completions.ChatCompletionTool;
 import com.openai.models.chat.completions.ChatCompletionToolChoiceOption;
 import com.openai.models.chat.completions.ChatCompletionToolMessageParam;
@@ -65,7 +68,9 @@ import reactor.core.publisher.Flux;
 import reactor.core.scheduler.Schedulers;
 import tools.jackson.databind.JsonNode;
 
+import org.springframework.ai.chat.messages.AbstractMessage;
 import org.springframework.ai.chat.messages.AssistantMessage;
+import org.springframework.ai.chat.messages.Message;
 import org.springframework.ai.chat.messages.MessageType;
 import org.springframework.ai.chat.messages.ToolResponseMessage;
 import org.springframework.ai.chat.messages.UserMessage;
@@ -814,8 +819,19 @@ public class OpenAiSdkChatModel implements ChatModel {
 		List<ChatCompletionMessageParam> chatCompletionMessageParams = prompt.getInstructions()
 			.stream()
 			.map(message -> {
-				if (message.getMessageType() == MessageType.USER || message.getMessageType() == MessageType.SYSTEM) {
-					// Handle simple text content for user and system messages
+				if (message.getMessageType() == MessageType.SYSTEM) {
+					ChatCompletionSystemMessageParam.Builder systemBuilder = ChatCompletionSystemMessageParam.builder();
+
+					String systemText = message.getText();
+					if (systemText != null) {
+						systemBuilder.content(systemText);
+					}
+
+					applyMetadata(message, systemBuilder::putAdditionalProperty, systemBuilder::name);
+
+					return List.of(ChatCompletionMessageParam.ofSystem(systemBuilder.build()));
+				}
+				else if (message.getMessageType() == MessageType.USER) {
 					ChatCompletionUserMessageParam.Builder builder = ChatCompletionUserMessageParam.builder();
 
 					if (message instanceof UserMessage userMessage
@@ -842,11 +858,6 @@ public class OpenAiSdkChatModel implements ChatModel {
 											.build()));
 								}
 								else if (media.getData() instanceof String text) {
-									// The org.springframework.ai.content.Media object
-									// should store the URL as a java.net.URI but it
-									// transforms it to String somewhere along the way,
-									// for example in its Builder class. So, we accept
-									// String as well here for image URLs.
 									parts.add(ChatCompletionContentPart
 										.ofImageUrl(ChatCompletionContentPartImage.builder()
 											.imageUrl(
@@ -854,8 +865,6 @@ public class OpenAiSdkChatModel implements ChatModel {
 											.build()));
 								}
 								else if (media.getData() instanceof byte[] bytes) {
-									// Assume the bytes are an image. So, convert the
-									// bytes to a base64 encoded
 									ChatCompletionContentPartImage.ImageUrl.Builder imageUrlBuilder = ChatCompletionContentPartImage.ImageUrl
 										.builder();
 
@@ -887,8 +896,6 @@ public class OpenAiSdkChatModel implements ChatModel {
 										.build()));
 							}
 							else {
-								// Assume it's a file or other media type represented as a
-								// data URL
 								parts.add(ChatCompletionContentPart.ofText(ChatCompletionContentPartText.builder()
 									.text(fromMediaData(media.getMimeType(), media.getData()))
 									.build()));
@@ -904,19 +911,13 @@ public class OpenAiSdkChatModel implements ChatModel {
 						}
 					}
 
-					if (message.getMessageType() == MessageType.USER) {
-						builder.role(JsonValue.from(MessageType.USER.getValue()));
-					}
-					else {
-						builder.role(JsonValue.from(MessageType.SYSTEM.getValue()));
-					}
+					applyMetadata(message, builder::putAdditionalProperty, builder::name);
 
 					return List.of(ChatCompletionMessageParam.ofUser(builder.build()));
 				}
 				else if (message.getMessageType() == MessageType.ASSISTANT) {
 					var assistantMessage = (AssistantMessage) message;
-					ChatCompletionAssistantMessageParam.Builder builder = ChatCompletionAssistantMessageParam.builder()
-						.role(JsonValue.from(MessageType.ASSISTANT.getValue()));
+					ChatCompletionAssistantMessageParam.Builder builder = ChatCompletionAssistantMessageParam.builder();
 
 					if (assistantMessage.getText() != null) {
 						builder.content(ChatCompletionAssistantMessageParam.builder()
@@ -941,6 +942,8 @@ public class OpenAiSdkChatModel implements ChatModel {
 						builder.toolCalls(toolCalls);
 					}
 
+					applyMetadata(message, builder::putAdditionalProperty, builder::name);
+
 					return List.of(ChatCompletionMessageParam.ofAssistant(builder.build()));
 				}
 				else if (message.getMessageType() == MessageType.TOOL) {
@@ -948,7 +951,8 @@ public class OpenAiSdkChatModel implements ChatModel {
 
 					ChatCompletionToolMessageParam.Builder builder = ChatCompletionToolMessageParam.builder();
 					builder.content(toolMessage.getText() != null ? toolMessage.getText() : "");
-					builder.role(JsonValue.from(MessageType.TOOL.getValue()));
+
+					applyMetadata(message, builder::putAdditionalProperty, null);
 
 					if (toolMessage.getResponses().isEmpty()) {
 						return List.of(ChatCompletionMessageParam.ofTool(builder.build()));
@@ -1198,6 +1202,28 @@ public class OpenAiSdkChatModel implements ChatModel {
 		else {
 			throw new IllegalArgumentException(
 					"Unsupported media data type: " + mediaContentData.getClass().getSimpleName());
+		}
+	}
+
+	private static void applyMetadata(Message message, BiConsumer<String, JsonValue> additionalPropertySetter,
+			@Nullable Consumer<String> nameSetter) {
+		Map<String, Object> metadata = message.getMetadata();
+		if (metadata == null || metadata.isEmpty()) {
+			return;
+		}
+		for (Map.Entry<String, Object> entry : metadata.entrySet()) {
+			String key = entry.getKey();
+			if (AbstractMessage.MESSAGE_TYPE.equals(key)) {
+				continue;
+			}
+			if ("name".equals(key) && nameSetter != null) {
+				Object value = entry.getValue();
+				if (value instanceof String name && !name.isEmpty()) {
+					nameSetter.accept(name);
+					continue;
+				}
+			}
+			additionalPropertySetter.accept(key, JsonValue.from(entry.getValue()));
 		}
 	}
 
